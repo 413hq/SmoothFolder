@@ -12,7 +12,13 @@ permissions:
 jobs:
   build:
     name: Build Windows
-    runs-on: windows-latest
+    if: github.ref == 'refs/heads/main'
+    runs-on:
+      group: public-ci
+      labels: [self-hosted, Windows, X64, public-ci]
+    defaults:
+      run:
+        shell: powershell
 
     steps:
       - name: Checkout

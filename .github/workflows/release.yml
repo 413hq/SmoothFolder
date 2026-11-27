@@ -1,100 +1,122 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag pointing to a commit in main
+        required: true
+        type: string
+      publish:
+        description: Publish the GitHub release after building
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: smoothfolder-release-${{ inputs.tag }}
+  cancel-in-progress: false
 
 jobs:
-  publish:
-    name: Publish ${{ matrix.runtime }}
-    runs-on: windows-latest
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on:
+      group: public-ci
+      labels: [self-hosted, Linux, X64, public-ci]
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the release tag belongs to main
+        id: tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z._-]*$ ]]
+          commit=$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")
+          git merge-base --is-ancestor "$commit" "$GITHUB_SHA"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
+  package:
+    name: Package ${{ matrix.runtime }}
+    needs: prepare
+    runs-on:
+      group: public-ci
+      labels: [self-hosted, Windows, X64, public-ci]
     strategy:
       fail-fast: false
       matrix:
-        runtime:
-          - win-x64
-          - win-arm64
-
+        runtime: [win-x64, win-arm64]
+    defaults:
+      run:
+        shell: powershell
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      TARGET_RUNTIME: ${{ matrix.runtime }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup .NET 10
-        uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
-
-      - name: Restore ${{ matrix.runtime }} publish target
-        run: dotnet restore SmoothFolder.csproj -r ${{ matrix.runtime }}
-
-      - name: Publish self-contained single-file app
-        shell: pwsh
+      - name: Build and package
         run: |
-          $runtime = "${{ matrix.runtime }}"
-          $output = "dist\$runtime"
-
-          dotnet publish SmoothFolder.csproj `
-            -c Release `
-            -r $runtime `
-            --self-contained true `
-            --no-restore `
-            -p:PublishSingleFile=true `
-            -p:IncludeNativeLibrariesForSelfExtract=true `
-            -p:DebugType=None `
-            -p:DebugSymbols=false `
-            -o $output
-
-          Compress-Archive `
-            -Path "$output\*" `
-            -DestinationPath "SmoothFolder-${{ github.ref_name }}-$runtime.zip"
-
-      - name: Upload release artifact
-        uses: actions/upload-artifact@v4
+          $out = "dist\$env:TARGET_RUNTIME"
+          dotnet publish SmoothFolder.csproj -c Release -r $env:TARGET_RUNTIME --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -p:DebugSymbols=false -o $out
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Compress-Archive -Path "$out\*" -DestinationPath "SmoothFolder-$env:RELEASE_TAG-$env:TARGET_RUNTIME.zip" -Force
+      - uses: actions/upload-artifact@v4
         with:
           name: SmoothFolder-${{ matrix.runtime }}
-          path: SmoothFolder-${{ github.ref_name }}-${{ matrix.runtime }}.zip
+          path: SmoothFolder-${{ inputs.tag }}-${{ matrix.runtime }}.zip
           if-no-files-found: error
 
   release:
-    name: Create GitHub Release
-    needs: publish
-    runs-on: ubuntu-latest
-
+    needs: [prepare, package]
+    runs-on:
+      group: public-ci
+      labels: [self-hosted, Linux, X64, public-ci]
+    permissions:
+      contents: write
     steps:
-      - name: Download published artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-
-      - name: Create checksums
-        shell: bash
+      - name: Generate and verify release checksums
+        working-directory: dist
         run: |
-          cd dist
           sha256sum *.zip > SHA256SUMS.txt
-
-      - name: Create or update GitHub Release
+          sha256sum --check SHA256SUMS.txt
+      - name: Create or update GitHub release
+        if: inputs.publish
+        uses: actions/github-script@v8
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        shell: bash
-        run: |
-          tag="${GITHUB_REF_NAME}"
-          policy_url="https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/CODE_SIGNING.md"
-          policy_note="Code signing policy: ${policy_url}"
-
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" dist/*.zip dist/SHA256SUMS.txt --clobber
-          else
-            gh release create "$tag" \
-              dist/*.zip \
-              dist/SHA256SUMS.txt \
-              --title "SmoothFolder $tag" \
-              --notes "$policy_note" \
-              --generate-notes
-          fi
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const repo = context.repo;
+            const tag = process.env.RELEASE_TAG;
+            const notes = `Code signing policy: https://github.com/${repo.owner}/${repo.repo}/blob/${process.env.RELEASE_COMMIT}/CODE_SIGNING.md`;
+            let release;
+            try {
+              ({data: release} = await github.rest.repos.getReleaseByTag({...repo, tag}));
+            } catch (error) {
+              if (error.status !== 404) throw error;
+              ({data: release} = await github.rest.repos.createRelease({...repo, tag_name: tag, name: `SmoothFolder ${tag}`, body: notes, generate_release_notes: true}));
+            }
+            const files = fs.readdirSync('dist').filter(name => name.endsWith('.zip') || name === 'SHA256SUMS.txt');
+            for (const name of files) {
+              const existing = release.assets.find(asset => asset.name === name);
+              if (existing) await github.rest.repos.deleteReleaseAsset({...repo, asset_id: existing.id});
+              await github.rest.repos.uploadReleaseAsset({...repo, release_id: release.id, name, data: fs.readFileSync('dist/' + name)});
+            }
