@@ -64,6 +64,8 @@ jobs:
           ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
       - uses: actions/setup-dotnet@v4
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.tool_cache }}/dotnet
         with:
           dotnet-version: 10.0.x
       - name: Build and package
