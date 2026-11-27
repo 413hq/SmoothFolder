@@ -48,7 +48,7 @@ Windows taskbar and Alt+Tab/task-switcher surfaces.
 
 ### GitHub Releases
 
-Tagged releases are built automatically by GitHub Actions.
+Versioned releases are built by GitHub Actions from the Release workflow on `main`.
 
 Download the archive for your machine:
 
@@ -320,24 +320,30 @@ SmoothFolder does not need a cloud service for its core functionality.
 
 ### CI
 
-`.github/workflows/ci.yml` runs on pushes to `main` / `master` and on pull
-requests. It restores, builds, and performs a Windows x64 publish smoke test.
+The CI workflow runs on pushes to `main` and supports manual runs from `main`.
+It restores, builds, and performs a Windows x64 publish smoke test on the public
+self-hosted Windows runner.
 
 ### Releases
 
-`.github/workflows/release.yml` runs when a version tag is pushed:
+Create a version tag on a commit that is already on `main`, push it, then run
+**Actions → Release → Run workflow** from `main`:
 
 ```powershell
-git tag v0.2.0
-git push origin v0.2.0
+$version = 'v1.2.3'
+git tag $version
+git push origin $version
+gh workflow run release.yml --ref main -f "tag=$version" -f publish=true
 ```
+
+Leave `publish` unchecked to build and verify the packages without publishing them.
 
 The workflow:
 
 1. publishes self-contained single-file builds for `win-x64` and `win-arm64`;
 2. packages each build as a ZIP;
 3. generates SHA-256 checksums;
-4. creates a GitHub Release with automatically generated release notes.
+4. publishes a GitHub Release with automatically generated notes when `publish` is selected.
 
 ## Code signing policy
 
@@ -384,7 +390,7 @@ SmoothFolder/
 ├── Native/                 Win32 / DWM integration
 ├── Services/               Configuration, icons, launching, imports and logging
 ├── Views/                  WPF folder tiles, popups and dialogs
-├── .github/workflows/      CI and tagged GitHub release automation
+├── .github/workflows/      CI and versioned GitHub release automation
 ├── App.xaml
 ├── App.xaml.cs
 └── SmoothFolder.csproj
